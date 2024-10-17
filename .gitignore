@@ -25,3 +25,5 @@ _testmain.go
 *.prof
 
 .DS_Store
+gomodoro
+coverage.out

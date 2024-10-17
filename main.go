@@ -1,144 +1,364 @@
 package main
 
 import (
-	"encoding/json"
-	"flag"
 	"fmt"
-	"log"
-	"net"
 	"os"
+	"os/exec"
 	"os/signal"
-	"path"
-	"syscall"
+	"strconv"
 	"time"
+
+	"github.com/charmbracelet/bubbles/progress"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/urfave/cli/v2"
 )
+
+type screen int
+
+var version = "dev"
 
 const (
-	ConfigDir   = ".config/gomodoro"
-	LogFileName = "gomodoro.json"
+	inputScreen screen = iota
+	timerScreen
 )
 
-// Gomodoro holds the config for the current timer
-type TimerConfig struct {
-	StartTime time.Time
-	Duration  time.Duration
-	Interval  time.Duration
+type model struct {
+	focusIndex    int
+	inputs        []textinput.Model
+	progressBar   progress.Model
+	state         string
+	intervalNum   int
+	timer         *time.Timer
+	remaining     time.Duration
+	totalTime     time.Duration
+	currentScreen screen
+	intervals     int
+	breakTime     time.Duration
+	focusTime     time.Duration
+	onFocusStart  []string
+	onFocusEnd    []string
+	onIntervalEnd []string
+	isFocus       bool
+	fullscreen    bool
+	width         int
+	height        int
 }
 
-// PomoStatus Represents the status of the Gomodor timer at a given moment
-type PomoStatus struct {
-	Status           string
-	StartTime        int64
-	DurationSeconds  float64
-	RemainingSeconds float64
-	Done             bool
-}
+func initialModel(fullscreen bool, colorLeft string, colorRight string) model {
+	inputs := make([]textinput.Model, 3)
 
-// timeRemaining returns the remaining duration rounded to the nearest interval
-func timeRemaining(start time.Time, duration time.Duration, interval time.Duration) time.Duration {
-	return (duration - time.Since(start)).Round(interval)
-}
-
-// fmtJSON returns a JSON string for a given interface and safely returns an err
-func fmtJSON(obj interface{}) (string, error) {
-	bstring, err := json.Marshal(obj)
-	if err != nil {
-		return "", err
-	}
-	return string(bstring[:]), err
-}
-
-// logRemaining prints a JSON formatted string logging the time remaining in the timer
-func logRemaining(logFile *os.File, timerConfig TimerConfig) error {
-	timeRemaining := timeRemaining(timerConfig.StartTime, timerConfig.Duration, timerConfig.Interval)
-	err := logTextStatus(logFile, timerConfig, timeRemaining.String(), false)
-	return err
-}
-
-// logTextStatus logs the status of a timer with a given string
-func logTextStatus(logFile *os.File, timerConfig TimerConfig, status string, done bool) error {
-	// TODO: Find a better way than calculating this twice
-	timeRemaining := timeRemaining(timerConfig.StartTime, timerConfig.Duration, timerConfig.Interval)
-	jstring, err := fmtJSON(&PomoStatus{
-		Status:           status,
-		StartTime:        timerConfig.StartTime.Unix(),
-		DurationSeconds:  timerConfig.Duration.Seconds(),
-		RemainingSeconds: timeRemaining.Seconds(),
-		Done:             done,
-	})
-	if err == nil {
-		if logFile != nil {
-			logFile.WriteString(jstring + "\n")
+	// Set up text input models for interval length, break length, and total intervals
+	for i := range inputs {
+		inputs[i] = textinput.New()
+		inputs[i].CharLimit = 10 // Increase char limit to allow duration strings
+		if i == 0 {
+			inputs[i].Focus() // Start focus on first input
 		}
-		fmt.Printf("%s / %s\n", status, timerConfig.Duration.String())
-
 	}
-	return err
+
+	inputs[0].Placeholder = "Interval length (minutes or duration)"
+	inputs[1].Placeholder = "Break length (minutes or duration)"
+	inputs[2].Placeholder = "Number of intervals"
+
+	return model{
+		inputs:        inputs,
+		progressBar:   progress.New(progress.WithScaledGradient(colorLeft, colorRight)),
+		state:         "stopped",
+		intervalNum:   1,
+		remaining:     0,
+		totalTime:     0,
+		currentScreen: inputScreen, // Start on input screen
+		isFocus:       true,
+		fullscreen:    fullscreen,
+	}
 }
 
-func tryLock() (net.Listener, error) {
-	return net.Listen("unix", "/tmp/gomodoro")
+func (m model) Init() tea.Cmd {
+	// Handle Ctrl+C for graceful exit
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, os.Interrupt)
+	go func() {
+		<-c
+		fmt.Println("\nExiting...")
+		os.Exit(0)
+	}()
+
+	return textinput.Blink
 }
 
-func openLogFile() (*os.File, error) {
-	dir := path.Join(os.Getenv("HOME"), ConfigDir)
-	os.MkdirAll(dir, os.ModePerm)
-	logFile, err := os.OpenFile(path.Join(dir, LogFileName), os.O_APPEND|os.O_RDWR|os.O_CREATE, os.ModePerm)
-	return logFile, err
+func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "ctrl+c":
+			// Gracefully exit
+			return m, tea.Quit
+
+		case "tab":
+			// Move to the next input field
+			m.focusIndex = (m.focusIndex + 1) % len(m.inputs)
+			m.updateFocus()
+			return m, nil
+
+		case "shift+tab":
+			// Move to the previous input field
+			m.focusIndex = (m.focusIndex - 1 + len(m.inputs)) % len(m.inputs)
+			m.updateFocus()
+			return m, nil
+
+		case "enter":
+			if m.currentScreen == inputScreen {
+				// Handle inputs and move to the timer screen
+				if m.focusIndex == len(m.inputs)-1 {
+					focusTime, err := parseDuration(m.inputs[0].Value())
+					if err != nil {
+						focusTime, _ = time.ParseDuration(m.inputs[0].Value() + "m")
+					}
+
+					breakTime, err := parseDuration(m.inputs[1].Value())
+					if err != nil {
+						breakTime, _ = time.ParseDuration(m.inputs[1].Value() + "m")
+					}
+
+					m.intervals = atoi(m.inputs[2].Value())
+					m.focusTime = focusTime
+					m.breakTime = breakTime
+					m.remaining = focusTime
+					m.totalTime = focusTime
+					m.state = "Focus"
+					m.timer = time.NewTimer(time.Second)
+					m.currentScreen = timerScreen
+
+					// Run onFocusStart commands
+					m.runCommands(m.onFocusStart)
+
+					return m, tick()
+				} else {
+					// Move to next input field
+					m.focusIndex++
+					m.updateFocus()
+				}
+			}
+		}
+
+	case timeMsg:
+		// Handle timer update for each second
+		m.remaining -= time.Second
+		if m.remaining < 0 {
+			m.runCommands(m.onIntervalEnd)
+
+			if m.isFocus {
+				// Focus period ends, switch to break
+				m.isFocus = false
+				m.remaining = m.remaining + m.breakTime
+				m.totalTime = m.breakTime
+				m.state = "Break"
+
+				// Run onFocusEnd commands
+				m.runCommands(m.onFocusEnd)
+			} else {
+				// Break ends, switch back to focus or next interval
+				m.isFocus = true
+				m.intervalNum++
+				if m.intervalNum > m.intervals {
+					// All intervals completed
+					return m, tea.Quit
+				}
+				m.remaining = m.remaining + m.focusTime
+				m.totalTime = m.focusTime
+				m.state = "Focus"
+
+				// Run onFocusStart commands
+				m.runCommands(m.onFocusStart)
+			}
+			return m, tick()
+		}
+		return m, tick()
+
+	case tea.WindowSizeMsg:
+		if m.fullscreen {
+			m.width = msg.Width
+			m.height = msg.Height
+		}
+	}
+
+	// Update text inputs
+	cmds := make([]tea.Cmd, len(m.inputs))
+	for i := range m.inputs {
+		m.inputs[i], cmds[i] = m.inputs[i].Update(msg)
+	}
+
+	return m, tea.Batch(cmds...)
+}
+
+// Tick every second
+type timeMsg time.Time
+
+func tick() tea.Cmd {
+	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
+		return timeMsg(t)
+	})
+}
+
+// View rendering for input and timer screens
+func (m model) View() string {
+	switch m.currentScreen {
+	case inputScreen:
+		return m.inputScreenView()
+	case timerScreen:
+		return m.timerScreenView()
+	}
+	return ""
+}
+
+// View for input screen
+func (m model) inputScreenView() string {
+	var builder string
+	builder = "Enter your Pomodoro settings:\n\n"
+	for i := range m.inputs {
+		builder += m.inputs[i].View() + "\n"
+	}
+	builder += "\nUse TAB to navigate, ENTER to start."
+	return builder
+}
+
+// View for timer screen with optional fullscreen centering
+func (m model) timerScreenView() string {
+	progressView := m.progressBar.ViewAs(float64(m.totalTime-m.remaining) / float64(m.totalTime))
+
+	status := lipgloss.NewStyle().Bold(true).Render(fmt.Sprintf("State: %s", m.state))
+	intervalInfo := fmt.Sprintf("Interval: %d / %d", m.intervalNum, m.intervals)
+	timeLeft := fmt.Sprintf("Time left: %s", m.remaining.String())
+
+	timerView := fmt.Sprintf("%s\n%s\n%s\n\n%s", status, intervalInfo, timeLeft, progressView)
+
+	if m.fullscreen {
+		return lipgloss.NewStyle().Width(m.width).Height(m.height).Align(lipgloss.Center, lipgloss.Center).Render(timerView)
+	}
+	return timerView
+}
+
+// Helper to update input focus
+func (m *model) updateFocus() {
+	for i := range m.inputs {
+		if i == m.focusIndex {
+			m.inputs[i].Focus()
+		} else {
+			m.inputs[i].Blur()
+		}
+	}
+}
+
+// Helper to run shell commands
+func (m *model) runCommands(commands []string) {
+	for _, cmdStr := range commands {
+		cmd := exec.Command("sh", "-c", cmdStr)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Printf("Error running command: %v\n", err)
+		}
+	}
+}
+
+// Helper to parse duration or treat an integer as minutes
+func parseDuration(input string) (time.Duration, error) {
+	if minutes, err := strconv.Atoi(input); err == nil {
+		return time.Duration(minutes) * time.Minute, nil
+	}
+	return time.ParseDuration(input)
+}
+
+// Helper to convert string to int
+func atoi(s string) int {
+	n, _ := strconv.Atoi(s)
+	return n
 }
 
 func main() {
-	var duration time.Duration
-	flag.DurationVar(&duration, "duration", 25*time.Minute, "Gomodoro duration")
-	var interval time.Duration
-	flag.DurationVar(&interval, "interval", 1*time.Second, "Gomodoro tick interval")
-	/* Haven't found a good way to tail a file in golang yet
-	 * var status bool
-	 * flag.BoolVar(&status, "status", false, "Only display current Gomodoro status")
-	 */
-	flag.Parse()
+	// Set up CLI app
+	app := &cli.App{
+		Name:  "Gomodoro",
+		Usage: "A Pomodoro timer with customizable shell commands",
+		Flags: []cli.Flag{
+			&cli.StringSliceFlag{
+				Name:  "on-focus-start",
+				Usage: "Command(s) to run when focus starts",
+			},
+			&cli.StringSliceFlag{
+				Name:  "on-focus-end",
+				Usage: "Command(s) to run when focus ends",
+			},
+			&cli.StringSliceFlag{
+				Name:  "on-interval-end",
+				Usage: "Command(s) to run when any interval ends",
+			},
+			&cli.BoolFlag{
+				Name:  "fullscreen",
+				Usage: "Enable fullscreen mode",
+			},
+			&cli.DurationFlag{
+				Name:  "focus",
+				Usage: "Focus time duration (default prompt for input)",
+			},
+			&cli.DurationFlag{
+				Name:  "break",
+				Usage: "Break time duration (default prompt for input)",
+			},
+			&cli.IntFlag{
+				Name:  "intervals",
+				Usage: "Number of intervals (default prompt for input)",
+			},
+			&cli.StringFlag{
+				Name:        "color-left",
+				Usage:       "Left color for progress bar",
+				DefaultText: "#ffdd57",
+			},
+			&cli.StringFlag{
+				Name:        "color-right",
+				Usage:       "Right color for progress bar",
+				DefaultText: "#57ddff",
+			},
+			&cli.BoolFlag{
+				Name:  "version",
+				Usage: "Show version",
+			},
+		},
+		Action: func(c *cli.Context) error {
+			if c.Bool("version") {
+				fmt.Println(version)
+				return nil
+			}
 
-	// Ensure obtain lock
-	lock, err := tryLock()
+			m := initialModel(c.Bool("fullscreen"), c.String("color-left"), c.String("color-right"))
+
+			// Collect command flags
+			m.onFocusStart = c.StringSlice("on-focus-start")
+			m.onFocusEnd = c.StringSlice("on-focus-end")
+			m.onIntervalEnd = c.StringSlice("on-interval-end")
+
+			// Set focus, break, and interval values if provided
+			if c.Duration("focus").String() != "0s" {
+				m.inputs[0].SetValue(c.String("focus"))
+			}
+			if c.Duration("break").String() != "0s" {
+				m.inputs[1].SetValue(c.String("break"))
+			}
+			if c.Int("intervals") != 0 {
+				m.inputs[2].SetValue(c.String("intervals"))
+			}
+
+			// Start tea program
+			p := tea.NewProgram(m, tea.WithAltScreen())
+			_, err := p.Run()
+			return err
+		},
+	}
+
+	err := app.Run(os.Args)
 	if err != nil {
-		// TODO: More helpful message
-		log.Fatal(err)
-		return
-	}
-	defer lock.Close()
-
-	// Open file for logging
-	logFile, err := openLogFile()
-	if err != nil {
-		lock.Close()
-		log.Fatal(err)
-		return
-	}
-	defer logFile.Close()
-
-	// Start timer
-	start := time.Now()
-	timerConfig := TimerConfig{
-		StartTime: start,
-		Duration:  duration,
-		Interval:  interval,
-	}
-	tick := time.Tick(interval)
-	end := time.After(duration)
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, os.Kill, syscall.SIGINT, syscall.SIGTERM)
-	for {
-		select {
-		case <-tick:
-			logRemaining(logFile, timerConfig)
-		case <-end:
-			logTextStatus(logFile, timerConfig, "Complete", true)
-			return
-		case <-stop:
-			logTextStatus(logFile, timerConfig, "Interrupted", true)
-			return
-		default:
-			time.Sleep(50 * time.Millisecond)
-		}
+		fmt.Println("Error:", err)
 	}
 }
