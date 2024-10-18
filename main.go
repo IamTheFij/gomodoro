@@ -82,6 +82,10 @@ func initialModel(fullscreen bool, colorLeft string, colorRight string) model {
 	inputs[2].Placeholder = "Number of intervals"
 	inputs[2].Validate = validateInt
 
+	if colorLeft == "" || colorRight == "" {
+		panic("Color values must be provided")
+	}
+
 	return model{
 		inputs:        inputs,
 		progressBar:   progress.New(progress.WithScaledGradient(colorLeft, colorRight)),
@@ -113,18 +117,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		switch msg.String() {
-		case "ctrl+c":
+		case "ctrl+c", "esc":
 			// Gracefully exit
 			return m, tea.Quit
 
-		case "tab":
+		case "q":
+			// Quit the program if on the timer screen
+			if m.currentScreen == timerScreen {
+				return m, tea.Quit
+			}
+
+		case "tab", "ctrl+n", "j", "down":
 			// Move to the next input field
 			m.focusIndex = (m.focusIndex + 1) % len(m.inputs)
 			m.updateFocus()
 
 			return m, nil
 
-		case "shift+tab":
+		case "shift+tab", "ctrl+p", "k", "up":
 			// Move to the previous input field
 			m.focusIndex = (m.focusIndex - 1 + len(m.inputs)) % len(m.inputs)
 			m.updateFocus()
@@ -175,6 +185,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case timeMsg:
 		// Handle timer update for each second
+		// TODO: Use absolute times to tick down remaining time rather than incrementing seconds
 		m.remaining -= time.Second
 		if m.remaining < 0 {
 			if m.isFocus {
@@ -388,6 +399,9 @@ func main() {
 				fmt.Println(version)
 				return nil
 			}
+
+			fmt.Printf("color-left: %s\n", c.String("color-left"))
+			fmt.Printf("color-right: %s\n", c.String("color-right"))
 
 			m := initialModel(c.Bool("fullscreen"), c.String("color-left"), c.String("color-right"))
 
