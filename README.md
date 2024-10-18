@@ -98,4 +98,3 @@ Contributions are welcome! Please open an issue or submit a pull request on GitH
 ## Author
 
 Gomodoro is developed by [iamthefij](https://github.com/iamthefij).
-
