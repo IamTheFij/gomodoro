@@ -1,14 +1,16 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strconv"
 	"strings"
 	"time"
 
+	shellrunner "git.iamthefij.com/iamthefij/go-shell-runner"
+	"git.iamthefij.com/iamthefij/slog"
 	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -18,7 +20,9 @@ import (
 
 type screen int
 
-var version = "dev"
+var (
+	version = "dev"
+)
 
 const (
 	inputScreen screen = iota
@@ -31,13 +35,12 @@ type model struct {
 	progressBar   progress.Model
 	state         string
 	intervalNum   int
-	timer         *time.Timer
 	remaining     time.Duration
-	totalTime     time.Duration
 	currentScreen screen
 	intervals     int
 	breakTime     time.Duration
 	focusTime     time.Duration
+	startTime     time.Time
 	onFocusStart  []string
 	onFocusEnd    []string
 	onIntervalEnd []string
@@ -46,6 +49,7 @@ type model struct {
 	width         int
 	height        int
 	err           error
+	shellrunner   *shellrunner.ShellRunner
 }
 
 func initialModel(fullscreen bool, colorLeft string, colorRight string) model {
@@ -92,10 +96,10 @@ func initialModel(fullscreen bool, colorLeft string, colorRight string) model {
 		state:         "stopped",
 		intervalNum:   1,
 		remaining:     0,
-		totalTime:     0,
 		currentScreen: inputScreen, // Start on input screen
 		isFocus:       true,
 		fullscreen:    fullscreen,
+		shellrunner:   shellrunner.NewShellRunner(),
 	}
 }
 
@@ -106,11 +110,22 @@ func (m model) Init() tea.Cmd {
 
 	go func() {
 		<-c
+		m.shellrunner.KillWithTimeout(10 * time.Second)
 		fmt.Println("\nExiting...")
 		os.Exit(0)
 	}()
 
+	m.shellrunner.Start()
+
 	return tea.Batch(tea.WindowSize(), textinput.Blink)
+}
+
+func (m model) totalTime() time.Duration {
+	if m.isFocus {
+		return m.focusTime
+	}
+
+	return m.breakTime
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -166,13 +181,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.focusTime = focusTime
 					m.breakTime = breakTime
 					m.remaining = focusTime
-					m.totalTime = focusTime
 					m.state = "Focus"
-					m.timer = time.NewTimer(time.Second)
 					m.currentScreen = timerScreen
+					m.startTime = time.Now()
 
 					// Run onFocusStart commands
-					m.runCommands(m.onFocusStart)
+					m.startCommands(m.onFocusStart)
 
 					return m, tick()
 				} else {
@@ -186,34 +200,32 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case timeMsg:
 		// Handle timer update for each second
 		// TODO: Use absolute times to tick down remaining time rather than incrementing seconds
-		m.remaining -= time.Second
+		m.remaining = m.totalTime() - time.Since(m.startTime)
 		if m.remaining < 0 {
 			if m.isFocus {
 				// Focus period ends, switch to break
 				m.isFocus = false
-				m.remaining = m.remaining + m.breakTime
-				m.totalTime = m.breakTime
 				m.state = "Break"
+				m.startTime = time.Now()
 
 				// Run onFocusEnd commands
-				m.runCommands(m.onFocusEnd)
+				m.startCommands(m.onFocusEnd)
 			} else {
 				// Break ends, switch back to focus or next interval
 				m.isFocus = true
 				m.intervalNum++
-				m.runCommands(m.onIntervalEnd)
+				m.startCommands(m.onIntervalEnd)
 
 				if m.intervalNum > m.intervals {
 					// All intervals completed
 					return m, tea.Quit
 				}
 
-				m.remaining = m.remaining + m.focusTime
-				m.totalTime = m.focusTime
 				m.state = "Focus"
+				m.startTime = time.Now()
 
 				// Run onFocusStart commands
-				m.runCommands(m.onFocusStart)
+				m.startCommands(m.onFocusStart)
 			}
 
 			return m, tick()
@@ -230,6 +242,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	cmds := make([]tea.Cmd, len(m.inputs))
 	for i := range m.inputs {
 		m.inputs[i], cmds[i] = m.inputs[i].Update(msg)
+	}
+
+	for {
+		result := m.shellrunner.GetResults()
+		if result == nil {
+			break
+		}
+
+		if result.ReturnCode != 0 {
+			m.err = errors.Join(m.err, fmt.Errorf("error running command: %s", result.Command))
+			// TODO: Create an error view
+			slog.Errorf("Error running command: %s", result.Command)
+			slog.Errorf("Error: %s", result.Output)
+			slog.Errorf("Error: %s", result.ErrOutput)
+		}
 	}
 
 	return m, tea.Batch(cmds...)
@@ -290,10 +317,10 @@ func (m model) timerScreenView() string {
 		m.progressBar.Width = m.width - progressBarPadding
 	}
 
-	progressView := m.progressBar.ViewAs(float64(m.totalTime-m.remaining) / float64(m.totalTime))
+	progressView := m.progressBar.ViewAs(float64(m.totalTime()-m.remaining) / float64(m.totalTime()))
 	status := lipgloss.NewStyle().Bold(true).Render(fmt.Sprintf("State: %s", m.state))
 	intervalInfo := fmt.Sprintf("Interval: %d / %d", m.intervalNum, m.intervals)
-	timeLeft := fmt.Sprintf("Time left: %s", m.remaining.String())
+	timeLeft := fmt.Sprintf("Time left: %s", m.remaining.Round(time.Second).String())
 
 	timerView := fmt.Sprintf("%s\n%s\n%s\n\n%s", status, intervalInfo, timeLeft, progressView)
 
@@ -305,25 +332,23 @@ func (m model) timerScreenView() string {
 }
 
 // Helper to update input focus
-func (m *model) updateFocus() {
-	for i := range m.inputs {
-		if i == m.focusIndex {
-			m.inputs[i].Focus()
-		} else {
-			m.inputs[i].Blur()
-		}
-	}
-}
+/*
+ * func (m *model) updateFocus() {
+ * 	for i := range m.inputs {
+ * 		if i == m.focusIndex {
+ * 			m.inputs[i].Focus()
+ * 		} else {
+ * 			m.inputs[i].Blur()
+ * 		}
+ * 	}
+ * }
+ */
 
 // Helper to run shell commands
-func (m *model) runCommands(commands []string) {
+func (m *model) startCommands(commands []string) {
 	for _, cmdStr := range commands {
-		cmd := exec.Command("sh", "-c", cmdStr)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-
-		if err := cmd.Run(); err != nil {
-			fmt.Printf("Error running command: %v\n", err)
+		if err := m.shellrunner.AddCommand(cmdStr, nil); err != nil {
+			m.err = fmt.Errorf("error adding command: %w", err)
 		}
 	}
 }
@@ -399,9 +424,6 @@ func main() {
 				fmt.Println(version)
 				return nil
 			}
-
-			fmt.Printf("color-left: %s\n", c.String("color-left"))
-			fmt.Printf("color-right: %s\n", c.String("color-right"))
 
 			m := initialModel(c.Bool("fullscreen"), c.String("color-left"), c.String("color-right"))
 
