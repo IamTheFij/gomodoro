@@ -16,22 +16,25 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/urfave/cli/v2"
+
+	"github.com/charmbracelet/huh"
 )
 
 type screen int
 
-var (
-	version = "dev"
-)
+var version = "dev"
 
 const (
-	inputScreen screen = iota
-	timerScreen
+	INPUT_SCREEN screen = iota
+	TIMER_SCREEN
+	FORM_FOCUS     = "focus"
+	FORM_BREAK     = "break"
+	FORM_INTERVALS = "intervals"
+	KILL_TIMEOUT   = 10 * time.Second
 )
 
 type model struct {
-	focusIndex    int
-	inputs        []textinput.Model
+	form          *huh.Form
 	progressBar   progress.Model
 	state         string
 	intervalNum   int
@@ -52,20 +55,8 @@ type model struct {
 	shellrunner   *shellrunner.ShellRunner
 }
 
-func initialModel(fullscreen bool, colorLeft string, colorRight string) model {
-	numInputs := 3
-	inputs := make([]textinput.Model, numInputs)
-
-	// Set up text input models for interval length, break length, and total intervals
-	for i := range inputs {
-		inputs[i] = textinput.New()
-		inputs[i].CharLimit = 10 // Increase char limit to allow duration strings
-
-		if i == 0 {
-			inputs[i].Focus() // Start focus on first input
-		}
-	}
-
+func initialModel(fullscreen bool, colorLeft string, colorRight string, defaultFocusTime, defaultBreakTime, defaultIntervals *string) model {
+	// Ceate validation functions for input
 	validateDuration := func(text string) error {
 		_, err := parseDuration(text)
 		return err
@@ -79,24 +70,51 @@ func initialModel(fullscreen bool, colorLeft string, colorRight string) model {
 		return nil
 	}
 
-	inputs[0].Placeholder = "Interval length (minutes or duration)"
-	inputs[0].Validate = validateDuration
-	inputs[1].Placeholder = "Break length (minutes or duration)"
-	inputs[1].Validate = validateDuration
-	inputs[2].Placeholder = "Number of intervals"
-	inputs[2].Validate = validateInt
-
 	if colorLeft == "" || colorRight == "" {
-		panic("Color values must be provided")
+		slog.Panicf("Color flags can't be empty")
+	}
+
+	// Create form fields
+	focusTime := huh.NewInput().
+		Key(FORM_FOCUS).
+		Title("Focus time").
+		Validate(validateDuration).
+		Placeholder("20m").
+		Description("How long should a focus session be?")
+
+	if defaultFocusTime != nil {
+		focusTime = focusTime.Value(defaultFocusTime)
+	}
+
+	breakTime := huh.NewInput().
+		Key(FORM_BREAK).
+		Title("Break time").
+		Validate(validateDuration).
+		Placeholder("10m").
+		Description("How long should a break session be?")
+
+	if defaultBreakTime != nil {
+		breakTime = breakTime.Value(defaultBreakTime)
+	}
+
+	intervals := huh.NewInput().
+		Key(FORM_INTERVALS).
+		Title("Intervals").
+		Validate(validateInt).
+		Placeholder("2").
+		Description("How many intervals do you want to do?")
+
+	if defaultIntervals != nil {
+		intervals = intervals.Value(defaultIntervals)
 	}
 
 	return model{
-		inputs:        inputs,
+		form:          huh.NewForm(huh.NewGroup(focusTime, breakTime, intervals)).WithShowErrors(true),
 		progressBar:   progress.New(progress.WithScaledGradient(colorLeft, colorRight)),
 		state:         "stopped",
 		intervalNum:   1,
 		remaining:     0,
-		currentScreen: inputScreen, // Start on input screen
+		currentScreen: INPUT_SCREEN, // Start on input screen
 		isFocus:       true,
 		fullscreen:    fullscreen,
 		shellrunner:   shellrunner.NewShellRunner(),
@@ -110,16 +128,20 @@ func (m model) Init() tea.Cmd {
 
 	go func() {
 		<-c
-		m.shellrunner.KillWithTimeout(10 * time.Second)
+
+		_ = m.shellrunner.KillWithTimeout(KILL_TIMEOUT)
+
 		fmt.Println("\nExiting...")
 		os.Exit(0)
 	}()
 
+	m.form.Init()
 	m.shellrunner.Start()
 
 	return tea.Batch(tea.WindowSize(), textinput.Blink)
 }
 
+// totalTime returns the total time for the current period (focus or break)
 func (m model) totalTime() time.Duration {
 	if m.isFocus {
 		return m.focusTime
@@ -129,6 +151,58 @@ func (m model) totalTime() time.Duration {
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	cmds := []tea.Cmd{}
+
+	// Handle input screen
+	if m.currentScreen == INPUT_SCREEN {
+		form, cmd := m.form.Update(msg)
+		if f, ok := form.(*huh.Form); ok {
+			m.form = f
+		}
+
+		cmds = append(cmds, cmd)
+
+		if m.form.State == huh.StateCompleted {
+			// Kick off the timer
+			focusTime, err := parseDuration(m.form.GetString(FORM_FOCUS))
+			if err != nil {
+				m.err = fmt.Errorf("error parsing focus time duration: %w", err)
+				slog.Fatalf("Error parsing focus time: %v", err)
+
+				return m, tea.Quit
+			}
+
+			breakTime, err := parseDuration(m.form.GetString(FORM_BREAK))
+			if err != nil {
+				m.err = fmt.Errorf("error parsing break time duration: %w", err)
+				slog.Fatalf("Error parsing break time: %v", err)
+
+				return m, tea.Quit
+			}
+
+			m.intervals, err = strconv.Atoi(m.form.GetString(FORM_INTERVALS))
+			if err != nil {
+				m.err = fmt.Errorf("error parsing interval: %w", err)
+				slog.Fatalf("Error parsing interval: %v", err)
+
+				return m, tea.Quit
+			}
+
+			m.focusTime = focusTime
+			m.breakTime = breakTime
+			m.remaining = focusTime
+			m.state = "Focus"
+			m.currentScreen = TIMER_SCREEN
+			m.startTime = time.Now()
+
+			// Run onFocusStart commands
+			m.startCommands(m.onFocusStart)
+
+			return m, tick()
+		}
+	}
+
+	// Handle any uncaptured input screen updates
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		switch msg.String() {
@@ -138,68 +212,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "q":
 			// Quit the program if on the timer screen
-			if m.currentScreen == timerScreen {
+			if m.currentScreen == TIMER_SCREEN {
 				return m, tea.Quit
-			}
-
-		case "tab", "ctrl+n", "j", "down":
-			// Move to the next input field
-			m.focusIndex = (m.focusIndex + 1) % len(m.inputs)
-			m.updateFocus()
-
-			return m, nil
-
-		case "shift+tab", "ctrl+p", "k", "up":
-			// Move to the previous input field
-			m.focusIndex = (m.focusIndex - 1 + len(m.inputs)) % len(m.inputs)
-			m.updateFocus()
-
-			return m, nil
-
-		case "enter":
-			if m.currentScreen == inputScreen {
-				// Handle inputs and move to the timer screen
-				if m.focusIndex == len(m.inputs)-1 {
-					focusTime, err := parseDuration(m.inputs[0].Value())
-					if err != nil {
-						m.err = fmt.Errorf("error parsing focus time duration: %w", err)
-						return m, nil
-					}
-
-					breakTime, err := parseDuration(m.inputs[1].Value())
-					if err != nil {
-						m.err = fmt.Errorf("error parsing break time duration: %w", err)
-						return m, nil
-					}
-
-					m.intervals, err = strconv.Atoi(m.inputs[2].Value())
-					if err != nil {
-						m.err = fmt.Errorf("error parsing interval: %w", err)
-						return m, nil
-					}
-
-					m.focusTime = focusTime
-					m.breakTime = breakTime
-					m.remaining = focusTime
-					m.state = "Focus"
-					m.currentScreen = timerScreen
-					m.startTime = time.Now()
-
-					// Run onFocusStart commands
-					m.startCommands(m.onFocusStart)
-
-					return m, tick()
-				} else {
-					// Move to next input field
-					m.focusIndex++
-					m.updateFocus()
-				}
 			}
 		}
 
 	case timeMsg:
 		// Handle timer update for each second
-		// TODO: Use absolute times to tick down remaining time rather than incrementing seconds
 		m.remaining = m.totalTime() - time.Since(m.startTime)
 		if m.remaining < 0 {
 			if m.isFocus {
@@ -238,12 +257,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 	}
 
-	// Update text inputs
-	cmds := make([]tea.Cmd, len(m.inputs))
-	for i := range m.inputs {
-		m.inputs[i], cmds[i] = m.inputs[i].Update(msg)
-	}
-
 	for {
 		result := m.shellrunner.GetResults()
 		if result == nil {
@@ -276,9 +289,9 @@ func (m model) View() string {
 	var s strings.Builder
 
 	switch m.currentScreen {
-	case inputScreen:
+	case INPUT_SCREEN:
 		s.WriteString(m.inputScreenView())
-	case timerScreen:
+	case TIMER_SCREEN:
 		s.WriteString(m.timerScreenView())
 	}
 
@@ -295,17 +308,7 @@ func (m model) inputScreenView() string {
 
 	builder.WriteString("Enter your Pomodoro settings:\n\n")
 
-	for i := range m.inputs {
-		builder.WriteString(m.inputs[i].View())
-
-		if m.inputs[i].Value() != "" && m.inputs[i].Err != nil {
-			builder.WriteString(fmt.Sprintf("Error: %v", m.inputs[i].Err))
-		}
-
-		builder.WriteString("\n")
-	}
-
-	builder.WriteString("\nUse TAB to navigate, ENTER to start.")
+	builder.WriteString(m.form.View())
 
 	return builder.String()
 }
@@ -322,7 +325,7 @@ func (m model) timerScreenView() string {
 	intervalInfo := fmt.Sprintf("Interval: %d / %d", m.intervalNum, m.intervals)
 	timeLeft := fmt.Sprintf("Time left: %s", m.remaining.Round(time.Second).String())
 
-	timerView := fmt.Sprintf("%s\n%s\n%s\n\n%s", status, intervalInfo, timeLeft, progressView)
+	timerView := fmt.Sprintf("%s\n%s\n%s\n\n%s\n\nPress q to quit", status, intervalInfo, timeLeft, progressView)
 
 	if m.fullscreen {
 		return lipgloss.NewStyle().Width(m.width).Height(m.height).Align(lipgloss.Center, lipgloss.Center).Render(timerView)
@@ -330,19 +333,6 @@ func (m model) timerScreenView() string {
 
 	return timerView
 }
-
-// Helper to update input focus
-/*
- * func (m *model) updateFocus() {
- * 	for i := range m.inputs {
- * 		if i == m.focusIndex {
- * 			m.inputs[i].Focus()
- * 		} else {
- * 			m.inputs[i].Blur()
- * 		}
- * 	}
- * }
- */
 
 // Helper to run shell commands
 func (m *model) startCommands(commands []string) {
@@ -425,23 +415,33 @@ func main() {
 				return nil
 			}
 
-			m := initialModel(c.Bool("fullscreen"), c.String("color-left"), c.String("color-right"))
+			// Set focus, break, and interval values if provided
+			var defaultFocusTime, defaultBreakTime, defaultIntervals *string
+
+			if focusTime := c.Duration("focus").String(); focusTime != "0s" {
+				defaultFocusTime = &focusTime
+			}
+			if breakTime := c.Duration("break").String(); breakTime != "0s" {
+				defaultBreakTime = &breakTime
+			}
+			if intervals := c.Int("intervals"); intervals != 0 {
+				intervalsString := strconv.Itoa(intervals)
+				defaultIntervals = &intervalsString
+			}
+
+			m := initialModel(
+				c.Bool("fullscreen"),
+				c.String("color-left"),
+				c.String("color-right"),
+				defaultFocusTime,
+				defaultBreakTime,
+				defaultIntervals,
+			)
 
 			// Collect command flags
 			m.onFocusStart = c.StringSlice("on-focus-start")
 			m.onFocusEnd = c.StringSlice("on-focus-end")
 			m.onIntervalEnd = c.StringSlice("on-interval-end")
-
-			// Set focus, break, and interval values if provided
-			if c.Duration("focus").String() != "0s" {
-				m.inputs[0].SetValue(c.String("focus"))
-			}
-			if c.Duration("break").String() != "0s" {
-				m.inputs[1].SetValue(c.String("break"))
-			}
-			if c.Int("intervals") != 0 {
-				m.inputs[2].SetValue(c.String("intervals"))
-			}
 
 			// Start tea program
 
