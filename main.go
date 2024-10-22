@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	shellrunner "git.iamthefij.com/iamthefij/go-shell-runner"
 	"git.iamthefij.com/iamthefij/slog"
+	"git.iamthefij.com/iamthefij/tortoise"
 	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -52,7 +52,7 @@ type model struct {
 	width         int
 	height        int
 	err           error
-	shellrunner   *shellrunner.ShellRunner
+	shellrunner   *tortoise.ShellRunner
 }
 
 func initialModel(fullscreen bool, colorLeft string, colorRight string, defaultFocusTime, defaultBreakTime, defaultIntervals *string) model {
@@ -117,7 +117,7 @@ func initialModel(fullscreen bool, colorLeft string, colorRight string, defaultF
 		currentScreen: INPUT_SCREEN, // Start on input screen
 		isFocus:       true,
 		fullscreen:    fullscreen,
-		shellrunner:   shellrunner.NewShellRunner(),
+		shellrunner:   tortoise.NewShellRunner(),
 	}
 }
 
