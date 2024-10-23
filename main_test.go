@@ -1,6 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,23 +64,45 @@ func TestParseDuration(t *testing.T) {
 
 // TestRunCommands tests the runCommands function
 func TestRunCommands(t *testing.T) {
-	m := initialModel(false, "#ffdd57", "#57ddff", nil, nil, nil)
+	m := newModelBasic(false, "#ffdd57", "#57ddff")
+	m.onFocusStart = []string{"echo Focus Start"}
+
 	m.Init()
-
-	m.startCommands([]string{"echo Hello, World!"})
-
-	m.shellrunner.Stop()
+	m.startCommands(m.onFocusStart)
 }
 
-func sendKeys(m model, keys ...tea.KeyType) (model, tea.Cmd) {
+func keyMsgs(keys ...interface{}) []tea.Msg {
+	keyMessages := []tea.Msg{}
+
+	for _, key := range keys {
+		switch keyType := key.(type) {
+		case tea.KeyType:
+			keyMessages = append(keyMessages, tea.KeyMsg{Type: keyType})
+		case string:
+			for _, r := range key.(string) {
+				keyMessages = append(keyMessages, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+			}
+		default:
+			panic(fmt.Sprintf("Unknown key type: %v", key))
+		}
+	}
+
+	return keyMessages
+}
+
+func sendKeys(m model, keys ...interface{}) (model, tea.Cmd) {
 	var updatedModel tea.Model
 
 	var cmd tea.Cmd
 
-	for _, key := range keys {
-		updatedModel, cmd = m.Update(tea.KeyMsg{Type: key})
+	for _, key := range keyMsgs(keys...) {
+		updatedModel, cmd = m.Update(key)
 		m = updatedModel.(model)
-		m.form.UpdateFieldPositions()
+
+		if cmd != nil {
+			updatedModel, cmd = m.Update(cmd())
+			m = updatedModel.(model)
+		}
 	}
 
 	return m, cmd
@@ -84,44 +110,70 @@ func sendKeys(m model, keys ...tea.KeyType) (model, tea.Cmd) {
 
 // TestInputView tests the Update method of the model for the input view
 func TestInputView(t *testing.T) {
-	focusInput := "10m"
-	breakInput := "5m"
-	intervalInput := "1"
+	m := newModel(false, "#ffdd57", "#57ddff", 0, 0, 0, []string{}, []string{}, []string{})
 
-	m := initialModel(false, "#ffdd57", "#57ddff", &focusInput, &breakInput, &intervalInput)
-	m.View()
-
-	assertEqual(t, m.currentScreen, INPUT_SCREEN, "Expected currentScreen to be inputScreen")
+	var updatedModel tea.Model
 
 	var resultCmd tea.Cmd
-	m, resultCmd = sendKeys(m, tea.KeyTab, tea.KeyTab, tea.KeyTab, tea.KeyEnter)
+
+	updatedModel, _ = m.Update(m.Init())
+	m = updatedModel.(model)
+
+	// Verify we're on the input screen
+	assertEqual(t, m.currentScreen, INPUT_SCREEN, "Expected currentScreen to be inputScreen")
+	assertFunc(t, strings.Contains, m.View(), "Break time", "Expected view to contain 'enter next'")
+
+	// Fill the form
+	m, resultCmd = sendKeys(m, "10m", tea.KeyEnter, "10m", tea.KeyEnter, "2", tea.KeyEnter)
 	assertNotEqual(t, resultCmd, nil, "Expected resultCmd to be not nil")
 
-	/*
-	 * assertEqual(t, m.form.State, huh.StateCompleted, fmt.Sprintf("Expected form state to be completed: %s", m.form.View()))
-	 * assertEqual(t, m.currentScreen, TIMER_SCREEN, "Expected currentScreen to be timerScreen")
-	 * assertEqual(t, m.remaining.Round(time.Second), 10*time.Minute, "Expected remaining to be 10 minutes")
-	 */
+	// Apply final next result
+	updatedModel, resultCmd = m.Update(resultCmd())
+	m = updatedModel.(model)
+
+	// Make sure the next command is to submit the form
+	assertNotEqual(t, resultCmd, nil, "Expected resultCmd to be not nil")
+	assertEqual(
+		t,
+		reflect.ValueOf(resultCmd).Pointer(),
+		reflect.ValueOf(formSubmit).Pointer(),
+		fmt.Sprintf("Expected resultCmd to be formSubmit, found %v", runtime.FuncForPC(reflect.ValueOf(resultCmd).Pointer()).Name()),
+	)
+
+	// Apply submit form command
+	updatedModel, resultCmd = m.Update(resultCmd())
+	m = updatedModel.(model)
 
 	assertEqual(t, m.err, nil, "Expected no error")
+	assertNotEqual(t, resultCmd, nil, "Expected resultCmd to be not nil")
+	assertEqual(
+		t,
+		reflect.ValueOf(resultCmd).Pointer(),
+		reflect.ValueOf(startTimer).Pointer(),
+		fmt.Sprintf("Expected resultCmd to be startTimer, found %v", runtime.FuncForPC(reflect.ValueOf(resultCmd).Pointer()).Name()),
+	)
 }
 
 func TestTimerView(t *testing.T) {
-	m := initialModel(false, "#ffdd57", "#57ddff", nil, nil, nil)
-	m.View()
+	m := newModel(false, "#ffdd57", "#57ddff", 10*time.Minute, 10*time.Minute, 2, []string{}, []string{}, []string{})
 
-	m.focusTime = 10 * time.Minute
-	m.breakTime = 10 * time.Minute
-	m.intervals = 2
-	m.state = "Focus"
-	m.currentScreen = TIMER_SCREEN
-	m.startTime = time.Now()
+	var updatedModel tea.Model
+
+	// Init model with timer values
+	updatedModel, _ = m.Update(m.Init())
+	m = updatedModel.(model)
+
+	// Start timer (batch result from above doesn't apply here)
+	updatedModel, _ = m.Update(startTimer())
+	m = updatedModel.(model)
 
 	// Test timer view
-	m.View()
+	assertEqual(t, m.currentScreen, TIMER_SCREEN, "Expected currentScreen to be timerScreen")
+	assertFunc(t, strings.Contains, m.View(), "Focus", "Expected view to contain 'Focus'")
+	assertEqual(t, m.state, "Focus", "Expected state to be 'Focus'")
 
 	oneSec := timeMsg(time.Now().Add(1 * time.Second))
-	updatedModel, _ := m.Update(oneSec)
+	updatedModel, _ = m.Update(oneSec)
 	m = updatedModel.(model)
 
 	assertEqual(t, m.state, "Focus", "Expected state to be 'Focus'")
