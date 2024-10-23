@@ -4,7 +4,7 @@ go 1.21.4
 
 require (
 	git.iamthefij.com/iamthefij/slog v1.3.0
-	git.iamthefij.com/iamthefij/tortoise v1.0.0
+	git.iamthefij.com/iamthefij/tortoise v1.0.1
 	github.com/charmbracelet/bubbles v0.20.0
 	github.com/charmbracelet/bubbletea v1.1.1
 	github.com/charmbracelet/huh v0.6.0
